@@ -2,7 +2,7 @@
 # Ensures compatibility with Sandy Bridge (Intel Core i5-2400S) and all older x64 CPUs:
 # SSE2 baseline only — NO AVX2, FMA, BMI1/BMI2, or F16C instructions required.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-cpu=x86-64"]
+rustflags = ["-C", "target-cpu=x86-64", "-C", "target-feature=+crt-static"]
 
 [target.x86_64-pc-windows-gnu]
 rustflags = ["-C", "target-cpu=x86-64"]

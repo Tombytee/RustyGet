@@ -21,8 +21,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   TARGET: x86_64-pc-windows-msvc
-  # Explicit x86-64 SSE2 baseline — NO AVX2/FMA/BMI (compatible with Intel Core i5-2400S)
-  RUSTFLAGS: "-C target-cpu=x86-64"
+  # Explicit x86-64 SSE2 baseline + static CRT — compatible with Intel Core i5-2400S and
+  # requires no separate VC++ Redistributable (VCRUNTIME140.dll).
+  RUSTFLAGS: "-C target-cpu=x86-64 -C target-feature=+crt-static"
 
 jobs:
   build-and-release:
@@ -90,15 +91,89 @@ jobs:
         shell: pwsh
         run: cargo build --release --target ${{ env.TARGET }}
 
-      - name: Smoke test built executable (--version)
+      - name: Verify Portable executable (--version, static CRT, and DX12 WARP GUI smoke test)
         shell: pwsh
         run: |
-          $exe = "target\${{ env.TARGET }}\release\RustyGet.exe"
-          if (-not (Test-Path $exe)) { throw "Built executable missing: $exe" }
-          $out = & $exe --version
-          Write-Host "Executable output: $out"
+          $ErrorActionPreference = 'Stop'
+          $ver = "${{ steps.version.outputs.version }}"
+          $exe = (Resolve-Path "target\${{ env.TARGET }}\release\RustyGet.exe").Path
           $size = (Get-Item $exe).Length
           Write-Host "Executable size: $size bytes"
+
+          # 1. Check PE imports for dynamic VCRUNTIME140.dll (should be statically linked)
+          python -c @"
+          import struct, sys
+          data = open(r'$exe', 'rb').read()
+          pe = struct.unpack_from('<I', data, 0x3C)[0]
+          opt = pe + 24
+          num_sec = struct.unpack_from('<H', data, pe+6)[0]
+          opt_sz = struct.unpack_from('<H', data, pe+20)[0]
+          secs = []
+          for i in range(num_sec):
+              s = opt + opt_sz + i * 40
+              va, ra = struct.unpack_from('<II', data, s+12)[0], struct.unpack_from('<I', data, s+20)[0]
+              vsz, rsz = struct.unpack_from('<I', data, s+8)[0], struct.unpack_from('<I', data, s+16)[0]
+              secs.append((va, vsz, ra, rsz))
+          def r2o(rva):
+              for va, vsz, ra, rsz in secs:
+                  if va <= rva < va + max(vsz, rsz):
+                      return ra + (rva - va)
+              return None
+          imp_rva = struct.unpack_from('<I', data, opt + 112 + 8)[0]
+          off = r2o(imp_rva)
+          dlls = []
+          while off is not None:
+              ilt, _, _, name_rva, _ = struct.unpack_from('<IIIII', data, off)
+              if ilt == 0 and name_rva == 0:
+                  break
+              noff = r2o(name_rva)
+              dlls.append(data[noff:data.index(b'\0', noff)].decode())
+              off += 20
+          print('Imported DLLs:', ', '.join(dlls))
+          if any(d.lower() == 'vcruntime140.dll' for d in dlls):
+              print('ERROR: VCRUNTIME140.dll is still dynamically imported!', file=sys.stderr)
+              sys.exit(1)
+          "@
+          if ($LASTEXITCODE -ne 0) { throw "Static CRT verification failed!" }
+
+          # 2. Verify --version exits cleanly with expected version string
+          $outFile = Join-Path $env:RUNNER_TEMP "rustyget_ver.txt"
+          $p = Start-Process -FilePath $exe -ArgumentList "--version" -RedirectStandardOutput $outFile -Wait -PassThru -NoNewWindow
+          $out = if (Test-Path $outFile) { (Get-Content $outFile -Raw).Trim() } else { "" }
+          Write-Host "--version exit=$($p.ExitCode) output='$out'"
+          if ($p.ExitCode -ne 0) { throw "--version failed with exit code $($p.ExitCode)" }
+          if ($out -ne "RustyGet $ver") { throw "Expected 'RustyGet $ver', got '$out'" }
+
+          # 3. Verify Portable GUI launches, creates window, renders via DX12 WARP, logs first frame, and exits 0
+          $portableDir = Join-Path $env:RUNNER_TEMP "RustyGetPortableTest"
+          if (Test-Path $portableDir) { Remove-Item -Recurse -Force $portableDir }
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          $portableExe = Join-Path $portableDir "RustyGet-Portable.exe"
+          Copy-Item $exe $portableExe -Force
+
+          $proc = Start-Process -FilePath $portableExe -ArgumentList "--software-render","--smoke-test" -PassThru
+          if (-not $proc.WaitForExit(60000)) {
+            $proc.Kill()
+            throw "Portable smoke test timed out after 60s!"
+          }
+          $logPath = Join-Path $portableDir "RustyGet-Data\logs\rustyget-startup.log"
+          if (Test-Path $logPath) {
+            Write-Host "=== Portable startup log ==="
+            Get-Content $logPath
+          }
+          if ($proc.ExitCode -ne 0) {
+            throw "Portable smoke test failed with exit code $($proc.ExitCode)"
+          }
+          if (-not (Test-Path $logPath)) {
+            throw "Portable startup log was not created at $logPath"
+          }
+          $logText = Get-Content $logPath -Raw
+          if ($logText -notmatch "First UI frame rendered successfully") {
+            throw "Portable smoke test did not render its first UI frame!"
+          }
+          if ($logText -notmatch "Smoke test succeeded") {
+            throw "Portable smoke test did not complete 3 frames!"
+          }
 
       - name: Prepare Portable executable
         shell: pwsh
@@ -106,7 +181,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target\${{ env.TARGET }}\release\RustyGet.exe" "dist\RustyGet-Portable.exe" -Force
 
-      - name: Ensure Inno Setup 6 is installed
+      - name: Ensure Inno Setup 6 is installed and build Setup.exe
         shell: pwsh
         run: |
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
@@ -120,6 +195,52 @@ jobs:
           & $iscc /DAppVersion="${{ steps.version.outputs.version }}" "installer\RustyGet.iss"
           if (-not (Test-Path "dist\RustyGet-Setup.exe")) {
             throw "RustyGet-Setup.exe was not generated!"
+          }
+
+      - name: Verify Setup installer (silent install + DX12 WARP GUI smoke test)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setupExe = (Resolve-Path "dist\RustyGet-Setup.exe").Path
+          $installDir = Join-Path $env:RUNNER_TEMP "RustyGetSetupTest"
+          if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
+
+          $inst = Start-Process -FilePath $setupExe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=`"$installDir`"" -Wait -PassThru
+          if ($inst.ExitCode -ne 0) {
+            throw "Setup installer failed with exit code $($inst.ExitCode)"
+          }
+          foreach ($f in @("RustyGet.exe", "install_mode.txt", "icon.ico")) {
+            $p = Join-Path $installDir $f
+            if (-not (Test-Path $p)) { throw "Missing installed file: $p" }
+          }
+          $modeTxt = (Get-Content (Join-Path $installDir "install_mode.txt") -Raw).Trim()
+          Write-Host "Installed install_mode.txt = '$modeTxt'"
+
+          $installedExe = Join-Path $installDir "RustyGet.exe"
+          $logPath = Join-Path $env:LOCALAPPDATA "Tombytee\RustyGet\data\logs\rustyget-startup.log"
+          if (Test-Path $logPath) { Remove-Item -Force $logPath }
+
+          $proc = Start-Process -FilePath $installedExe -ArgumentList "--software-render","--smoke-test" -PassThru
+          if (-not $proc.WaitForExit(60000)) {
+            $proc.Kill()
+            throw "Setup installed smoke test timed out after 60s!"
+          }
+          if (Test-Path $logPath) {
+            Write-Host "=== Setup startup log ==="
+            Get-Content $logPath
+          }
+          if ($proc.ExitCode -ne 0) {
+            throw "Setup installed smoke test failed with exit code $($proc.ExitCode)"
+          }
+          if (-not (Test-Path $logPath)) {
+            throw "Setup startup log was not created at $logPath"
+          }
+          $logText = Get-Content $logPath -Raw
+          if ($logText -notmatch "Install mode: Setup") {
+            throw "Installed app did not detect Setup install mode!"
+          }
+          if ($logText -notmatch "First UI frame rendered successfully") {
+            throw "Installed app did not render its first UI frame!"
           }
 
       - name: Generate SHA-256 checksums, latest.json, and release notes
@@ -157,14 +278,11 @@ jobs:
           - **RustyGet-Portable.exe** — Standalone single-file Portable executable (zero install required)
 
           ### Highlights
-          - Modern Rust + `egui`/`eframe` native UI with **Dark**, **Light**, and **System** themes (`#F46623` Rust orange accent)
-          - Original precision gear logo & custom vector icons
-          - Smart GitHub release finder & Windows architecture matching (`x86`, `x64`, `ARM64`; Installer first, Portable second)
-          - Streaming in-app downloads with progress, speed, ETA, cancel, retry, and automatic SHA-256 verification
-          - Browser fallback shown only when an in-app download fails
-          - SQLite-backed history, favorites, recent repositories, and settings
-          - Built-in self-updater using `latest.json` with SHA-256 verification for both Setup and Portable modes
-          - Built with x86-64 SSE2 baseline (no AVX2 required) and automatic OpenGL (Glow) → WGPU/WARP software compatibility fallback for older GPUs (including Intel HD Graphics 2000 on Windows 10)
+          - **Critical launch fix for Windows 10 + Intel HD Graphics 2000 (and OpenGL < 3.3 GPUs):** detects legacy Intel HD / GMA and Microsoft Basic Display adapters before touching OpenGL, enforces OpenGL 3.3+ for Glow (`glutin 0.32`), and uses **DirectX 12 WARP only** (`Backends::DX12` + `FXC`) without probing legacy GL drivers
+          - **Multi-stage panic-safe renderer fallback:** automatically falls back across `DX12 WARP` → `DX12` → `DX12/GL` → `Glow` with `panic = "unwind"` recovery and incomplete-startup crash sentinel detection
+          - **Startup diagnostics & error reporting:** writes flushed diagnostic logs to `RustyGet-Data\logs\rustyget-startup.log` (Portable) or `%LOCALAPPDATA%\Tombytee\RustyGet\data\logs\rustyget-startup.log` (Setup), and displays a native Windows error dialog if startup fails
+          - **Self-contained x86-64 SSE2 binary:** statically linked MSVC CRT (`+crt-static`) — no separate VC++ Redistributable (`VCRUNTIME140.dll`) required
+          - Preserves existing UI, branding, **Dark / Light / System** themes (`#F46623`), smart release matcher, SHA-256 verification, SQLite storage, and `latest.json` self-updater
 
           ### SHA-256 Checksums
           ``````

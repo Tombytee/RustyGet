@@ -1,6 +1,6 @@
 [package]
 name = "rustyget"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 authors = ["Tombytee"]
 description = "Built with Rust. Designed for Windows. Modern GitHub release finder and downloader."
@@ -77,4 +77,4 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+panic = "unwind"

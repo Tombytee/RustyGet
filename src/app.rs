@@ -96,6 +96,10 @@ pub struct RustyGetApp {
 
     // Toast notification
     toast: Option<Toast>,
+
+    // Startup diagnostics & automated smoke-test mode
+    smoke_test: bool,
+    frames_rendered: u32,
 }
 
 impl RustyGetApp {
@@ -105,20 +109,45 @@ impl RustyGetApp {
         graphics: GraphicsProbe,
         post_update: PostUpdateStatus,
     ) -> Self {
+        Self::new_with_options(cc, system, graphics, post_update, false)
+    }
+
+    pub fn new_with_options(
+        cc: &eframe::CreationContext<'_>,
+        system: SystemInfo,
+        graphics: GraphicsProbe,
+        post_update: PostUpdateStatus,
+        smoke_test: bool,
+    ) -> Self {
         configure_fonts(&cc.egui_ctx);
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
+            .or_else(|e| {
+                crate::logging::log_warn(format!(
+                    "Multi-threaded Tokio runtime init failed ({e}); retrying current-thread runtime."
+                ));
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+            })
             .expect("Failed to create tokio runtime");
 
         let (tx, rx) = mpsc::channel();
 
         let db_path = data_dir(system.install_mode).join("rustyget.db");
         let db = match Database::open(&db_path) {
-            Ok(d) => Some(d),
+            Ok(d) => {
+                crate::logging::log_info(format!("Opened SQLite database at {}", db_path.display()));
+                Some(d)
+            }
             Err(e) => {
+                crate::logging::log_warn(format!(
+                    "Failed to open SQLite DB at {}: {e}; using in-memory fallback",
+                    db_path.display()
+                ));
                 tracing::warn!("Failed to open SQLite DB at {}: {e}; using in-memory fallback", db_path.display());
                 Database::open_in_memory().ok()
             }
@@ -178,6 +207,8 @@ impl RustyGetApp {
             update_cancel_flag: None,
             show_update_banner: false,
             toast: None,
+            smoke_test,
+            frames_rendered: 0,
         };
 
         match post_update {
@@ -197,9 +228,14 @@ impl RustyGetApp {
             PostUpdateStatus::None => {}
         }
 
-        if app.settings.auto_check_updates {
+        if app.settings.auto_check_updates && !app.smoke_test {
             app.trigger_update_check(cc.egui_ctx.clone());
         }
+
+        crate::logging::log_info(format!(
+            "RustyGetApp initialized (renderer={}, smoke_test={smoke_test}).",
+            app.graphics.active_backend
+        ));
 
         app
     }
@@ -590,6 +626,22 @@ impl RustyGetApp {
 
 impl eframe::App for RustyGetApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.frames_rendered == 0 {
+            crate::logging::mark_first_frame_rendered();
+        }
+        self.frames_rendered = self.frames_rendered.saturating_add(1);
+        if self.smoke_test {
+            if self.frames_rendered >= 3 {
+                crate::logging::log_info(format!(
+                    "Smoke test succeeded after {} rendered frames (renderer={}).",
+                    self.frames_rendered, self.graphics.active_backend
+                ));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ctx.request_repaint();
+            }
+        }
+
         self.drain_events();
 
         // Dynamically re-apply theme when changed (or when System theme flips).

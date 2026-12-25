@@ -2,6 +2,23 @@
 
 All notable changes to RustyGet are documented in this file.
 
+## [1.0.1] - 2026-12-25
+
+### Fixed
+- **Critical startup failure on Windows 10 with Intel HD Graphics 2000 (and other OpenGL < 3.3 GPUs):**
+  - Detected legacy Intel HD / GMA and Microsoft Basic Display adapters safely via Win32 `EnumDisplayDevicesW` *before* loading `opengl32.dll` / `ig4icd64.dll`.
+  - Updated automatic fallback policy to require OpenGL 3.3+ (matching `eframe 0.31` / `glutin 0.32`'s default OpenGL 3.3 Core Profile request).
+  - Switched Windows DX12 WARP fallback to use `Backends::DX12` only with `Dx12Compiler::Fxc` (no `Backends::GL` probing that could crash legacy Intel OpenGL drivers).
+  - Added multi-stage renderer fallback (`DX12 WARP` → `DX12` → `DX12/GL` → `Glow`) wrapped in panic recovery (`panic = "unwind"`).
+- **Silent `--version` panic under `windows_subsystem = "windows"`:** replaced `println!` with broken-pipe-safe stdout writing.
+- **Zero-dependency Windows CRT:** enabled static CRT linking (`+crt-static`) on `x86_64-pc-windows-msvc` so `VCRUNTIME140.dll` is not required at runtime.
+
+### Added
+- Persistent, flushed startup diagnostic logging to `<data_dir>\logs\rustyget-startup.log` (with `%TEMP%\RustyGet\logs` fallback and 2 MB rotation), capturing tracing/log output, adapter probes, renderer attempts, panics, and backtraces.
+- Incomplete-startup crash sentinel (`startup.pending`) so even a hard native GPU driver crash triggers automatic DX12 WARP safe mode on the next launch.
+- Native Windows error dialog (`MessageBoxW`) when all renderer attempts fail, displaying diagnostic details and the log file path.
+- `--smoke-test` flag used by CI to verify real window creation, DX12 WARP rendering, first-frame logging, and clean exit for both Portable and Setup installs.
+
 ## [1.0.0] - 2026-12-25
 
 ### Added

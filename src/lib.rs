@@ -7,6 +7,7 @@ pub mod format;
 pub mod github;
 pub mod graphics;
 pub mod icons;
+pub mod logging;
 pub mod logo;
 pub mod models;
 pub mod parser;
