@@ -1,0 +1,11 @@
+/target/
+*.part
+*.bak
+*.log
+*.db
+*.db-shm
+*.db-wal
+dist/
+Output/
+.DS_Store
+Thumbs.db

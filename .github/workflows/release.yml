@@ -1,0 +1,230 @@
+name: Build and Release RustyGet
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      force_version:
+        description: "Optional explicit version override (e.g. 1.0.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rustyget-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-pc-windows-msvc
+  # Explicit x86-64 SSE2 baseline — NO AVX2/FMA/BMI (compatible with Intel Core i5-2400S)
+  RUSTFLAGS: "-C target-cpu=x86-64"
+
+jobs:
+  build-and-release:
+    name: Test, Package & Publish Windows Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine release version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $override = "${{ github.event.inputs.force_version }}".Trim()
+          if ($override -ne "") {
+            $ver = $override -replace '^[vV]', ''
+          } else {
+            git fetch --tags --force
+            $tags = git tag -l "v[0-9]*.[0-9]*.[0-9]*" | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' }
+            if (-not $tags -or $tags.Count -eq 0) {
+              $ver = "1.0.0"
+            } else {
+              $parsed = $tags | ForEach-Object { [version]($_ -replace '^v', '') } | Sort-Object -Descending
+              $latest = $parsed[0]
+              $ver = "$($latest.Major).$($latest.Minor).$($latest.Build + 1)"
+            }
+          }
+          $tag = "v$ver"
+          Write-Host "Computed release version: $tag"
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+          # Ensure Cargo.toml version matches the release tag and updater manifest
+          $cargo = Get-Content Cargo.toml -Raw
+          $cargo = $cargo -replace '(?m)^version = "[^"]+"', "version = `"$ver`""
+          Set-Content Cargo.toml -Value $cargo -NoNewline -Encoding UTF8
+
+      - name: Install Rust toolchain (MSVC x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify Cargo.toml version consistency
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.version }}"
+          $line = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1)
+          Write-Host "Cargo.toml: $($line.Line) | Expected: $ver"
+          if ($line.Line -notmatch [regex]::Escape("version = `"$ver`"")) {
+            throw "Version mismatch between Cargo.toml and release tag!"
+          }
+
+      - name: Run unit and integration tests
+        shell: pwsh
+        run: cargo test --target ${{ env.TARGET }} --all-targets
+
+      - name: Build Windows release binary (x86-64 SSE2 baseline)
+        shell: pwsh
+        run: cargo build --release --target ${{ env.TARGET }}
+
+      - name: Smoke test built executable (--version)
+        shell: pwsh
+        run: |
+          $exe = "target\${{ env.TARGET }}\release\RustyGet.exe"
+          if (-not (Test-Path $exe)) { throw "Built executable missing: $exe" }
+          $out = & $exe --version
+          Write-Host "Executable output: $out"
+          $size = (Get-Item $exe).Length
+          Write-Host "Executable size: $size bytes"
+
+      - name: Prepare Portable executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\${{ env.TARGET }}\release\RustyGet.exe" "dist\RustyGet-Portable.exe" -Force
+
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            Write-Host "Installing Inno Setup via Chocolatey..."
+            choco install innosetup --no-progress -y
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe not found after installation."
+          }
+          & $iscc /DAppVersion="${{ steps.version.outputs.version }}" "installer\RustyGet.iss"
+          if (-not (Test-Path "dist\RustyGet-Setup.exe")) {
+            throw "RustyGet-Setup.exe was not generated!"
+          }
+
+      - name: Generate SHA-256 checksums, latest.json, and release notes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = "${{ steps.version.outputs.version }}"
+          $tag = "${{ steps.version.outputs.tag }}"
+          $repo = "${{ github.repository }}"
+          $publishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $releaseUrl = "https://github.com/$repo/releases/tag/$tag"
+
+          $setupPath = "dist\RustyGet-Setup.exe"
+          $portablePath = "dist\RustyGet-Portable.exe"
+
+          $setupHash = (Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLower()
+          $portableHash = (Get-FileHash -Path $portablePath -Algorithm SHA256).Hash.ToLower()
+          $setupSize = (Get-Item $setupPath).Length
+          $portableSize = (Get-Item $portablePath).Length
+
+          # SHA256SUMS.txt
+          @(
+            "$setupHash  RustyGet-Setup.exe"
+            "$portableHash  RustyGet-Portable.exe"
+          ) | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding UTF8
+
+          # Release notes
+          $notes = @"
+          ## RustyGet $tag
+
+          **Built with Rust. Designed for Windows.**
+
+          ### Downloads
+          - **RustyGet-Setup.exe** — Windows Installer (recommended, supports automatic Setup updates)
+          - **RustyGet-Portable.exe** — Standalone single-file Portable executable (zero install required)
+
+          ### Highlights
+          - Modern Rust + `egui`/`eframe` native UI with **Dark**, **Light**, and **System** themes (`#F46623` Rust orange accent)
+          - Original precision gear logo & custom vector icons
+          - Smart GitHub release finder & Windows architecture matching (`x86`, `x64`, `ARM64`; Installer first, Portable second)
+          - Streaming in-app downloads with progress, speed, ETA, cancel, retry, and automatic SHA-256 verification
+          - Browser fallback shown only when an in-app download fails
+          - SQLite-backed history, favorites, recent repositories, and settings
+          - Built-in self-updater using `latest.json` with SHA-256 verification for both Setup and Portable modes
+          - Built with x86-64 SSE2 baseline (no AVX2 required) and automatic OpenGL (Glow) → WGPU/WARP software compatibility fallback for older GPUs (including Intel HD Graphics 2000 on Windows 10)
+
+          ### SHA-256 Checksums
+          ``````
+          $setupHash  RustyGet-Setup.exe
+          $portableHash  RustyGet-Portable.exe
+          ``````
+          "@
+          $notes | Set-Content -Path "dist\RELEASE_NOTES.md" -Encoding UTF8
+
+          # latest.json manifest for self-updater
+          $manifest = [ordered]@{
+            version = $ver
+            tag = $tag
+            published_at = $publishedAt
+            release_url = $releaseUrl
+            notes = "RustyGet $tag — Built with Rust. Designed for Windows."
+            assets = [ordered]@{
+              setup = [ordered]@{
+                name = "RustyGet-Setup.exe"
+                url = "https://github.com/$repo/releases/download/$tag/RustyGet-Setup.exe"
+                sha256 = $setupHash
+                size = $setupSize
+              }
+              portable = [ordered]@{
+                name = "RustyGet-Portable.exe"
+                url = "https://github.com/$repo/releases/download/$tag/RustyGet-Portable.exe"
+                sha256 = $portableHash
+                size = $portableSize
+              }
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content -Path "dist\latest.json" -Encoding UTF8
+
+          Write-Host "Generated release artifacts:"
+          Get-ChildItem dist | Format-Table Name, Length
+          Write-Host "latest.json:"
+          Get-Content dist\latest.json
+
+      - name: Create version tag and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ steps.version.outputs.tag }}"
+          $title = "RustyGet $tag"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if (-not (git tag -l $tag)) {
+            git tag -a $tag -m $title
+            git push origin $tag
+          }
+
+          gh release create $tag `
+            "dist\RustyGet-Setup.exe" `
+            "dist\RustyGet-Portable.exe" `
+            "dist\SHA256SUMS.txt" `
+            "dist\latest.json" `
+            --title $title `
+            --notes-file "dist\RELEASE_NOTES.md" `
+            --latest

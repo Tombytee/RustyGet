@@ -1,0 +1,16 @@
+pub mod app;
+pub mod checksum;
+pub mod compat;
+pub mod db;
+pub mod downloader;
+pub mod format;
+pub mod github;
+pub mod graphics;
+pub mod icons;
+pub mod logo;
+pub mod models;
+pub mod parser;
+pub mod sysinfo;
+pub mod theme;
+pub mod ui;
+pub mod updater;
